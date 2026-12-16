@@ -1,0 +1,113 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 관리자 = 아래 이메일로 로그인한 계정 (firebase-config.js의 ADMIN_EMAIL과 같게)
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == 'woo090115@gmail.com';
+    }
+    function isOwner(id) {
+      return request.auth != null && request.auth.uid == id;
+    }
+    // config/election 문서의 모드 스위치: open = 투표 모드, registration = 입후보 모드
+    function modeOn(key) {
+      return get(/databases/$(database)/documents/config/election).data.get(key, false) == true;
+    }
+    function notBanned(uid) {
+      return get(/databases/$(database)/documents/accounts/$(uid)).data.banned == false;
+    }
+
+    // 후보 페이지 모양 검사 (글자 수 제한 없음. Firestore 문서 하나는 1MB까지)
+    function validCand(d) {
+      return d.keys().hasOnly(['name','slogan','theme','blocks','order'])
+        && d.keys().hasAll(['name','slogan','theme','blocks','order'])
+        && d.name is string && d.name.size() > 0
+        && d.slogan is string
+        && d.theme is string
+        && d.blocks is string
+        && d.order is number;
+    }
+
+    match /config/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 조합원 명단: 관리자만
+    match /members/{name} {
+      allow read, write: if isAdmin();
+    }
+
+    // 투표 완료 표시 (누가 투표했는지만 기록, 누구를 찍었는지는 없음)
+    match /voters/{name} {
+      allow read: if isAdmin();
+      allow create: if modeOn('open')
+        && exists(/databases/$(database)/documents/members/$(name))
+        && request.resource.data.keys().hasOnly(['voted'])
+        && request.resource.data.voted == true;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // 표: 이름이 없음. 후보 id만 저장
+    match /ballots/{id} {
+      allow read: if isAdmin();
+      allow create: if modeOn('open')
+        && request.resource.data.keys().hasOnly(['candidateId'])
+        && request.resource.data.candidateId is string;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // 입후보자 계정 정보 (아이디, 차단 여부). 본인과 관리자만 읽음
+    match /accounts/{uid} {
+      allow read: if isAdmin() || isOwner(uid);
+      allow create: if isOwner(uid) && modeOn('registration')
+        && request.resource.data.keys().hasOnly(['loginId','banned'])
+        && request.resource.data.banned == false
+        && request.resource.data.loginId is string
+        && request.resource.data.loginId.size() <= 20;
+      allow update, delete: if isAdmin();
+    }
+
+    // 후보 페이지
+    //  - 읽기: 투표 모드가 켜졌을 때만 모두에게. 그 전에는 본인과 관리자만
+    //  - 만들기: 관리자, 또는 입후보 모드일 때 본인 계정(문서 id = 계정 uid)
+    //  - 고치기: 관리자, 또는 입후보 모드일 때 본인(내용 칸만)
+    // 후보 사진: 후보 페이지와 같은 조건으로 보이고, 입후보 모드일 때 본인만 올려요
+    match /images/{id} {
+      allow read: if modeOn('open') || isAdmin()
+        || (request.auth != null && resource.data.owner == request.auth.uid);
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['owner','data'])
+        && request.resource.data.owner == request.auth.uid
+        && request.resource.data.data is string
+        && request.resource.data.data.size() <= 300000
+        && modeOn('registration') && notBanned(request.auth.uid);
+      allow update: if false;
+      allow delete: if isAdmin()
+        || (request.auth != null && resource.data.owner == request.auth.uid);
+    }
+    match /notes/{uid} {
+      allow read: if isAdmin() || isOwner(uid);
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['text'])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 1000;
+      allow delete: if isAdmin();
+    }
+    match /candidates/{id} {
+      allow read: if modeOn('open') || isAdmin() || isOwner(id);
+      allow create: if validCand(request.resource.data)
+        && (isAdmin()
+            || (isOwner(id) && modeOn('registration')
+                && getAfter(/databases/$(database)/documents/accounts/$(id)).data.banned == false));
+      allow update: if validCand(request.resource.data)
+        && (isAdmin()
+            || (isOwner(id) && modeOn('registration') && notBanned(id)
+                && request.resource.data.order == resource.data.order));
+      allow delete: if isAdmin();
+    }
+  }
+}
